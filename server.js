@@ -1,4 +1,4 @@
-// Serveur de paiement Poupet Créations — version 5 (livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
+// Serveur de paiement Poupet Créations — version 6 (livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
 // Variables Railway : STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, SITE_URL, PB_URL, PB_CLE
 const crypto = require('crypto');
 const express = require('express');
@@ -76,8 +76,8 @@ app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res)
 
 app.use(express.json({ limit: '100kb' }));
 
-app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 5 }));
-app.get('/health', (req, res) => res.json({ status: 'ok', version: 5, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
+app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 6 }));
+app.get('/health', (req, res) => res.json({ status: 'ok', version: 6, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
 
 // ---------- Vérification d'un paiement (page « Merci ») ----------
 app.get('/session-status', async (req, res) => {
@@ -119,6 +119,8 @@ async function lireCode(code) {
 app.post('/create-checkout-session', async (req, res) => {
   try {
     const { items, code, siteUrl } = req.body || {};
+    const modeLiv = (req.body && req.body.livraison_mode) === 'relais' ? 'relais' : 'domicile';
+    const pointRelais = String((req.body && req.body.point_relais) || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     const origin = req.headers.origin;
     const site = SITES.includes(origin) ? origin : SITES.includes(String(siteUrl || '').replace(/\/$/, '')) ? String(siteUrl).replace(/\/$/, '') : null;
     if (!site) return res.status(403).json({ error: 'Adresse non autorisée' });
@@ -148,6 +150,10 @@ app.post('/create-checkout-session', async (req, res) => {
       remise = rec.type === 'pourcentage' ? eur(sousTotal * rec.valeur / 100) : Math.min(rec.valeur, sousTotal);
       codeValide = rec.code;
     }
+    if (modeLiv === 'relais') {
+      if (lignes.some(l => l.category === 'luminaires')) return res.status(400).json({ error: 'Les luminaires sont livrés à domicile uniquement.' });
+      if (pointRelais.length < 5) return res.status(400).json({ error: 'Indiquez votre point relais Mondial Relay.' });
+    }
     const livraison = calculerLivraison(lignes, sousTotal);
     if (sousTotal - remise + livraison < 0.5) return res.status(400).json({ error: 'Montant trop faible' });
 
@@ -163,10 +169,11 @@ app.post('/create-checkout-session', async (req, res) => {
       shipping_address_collection: { allowed_countries: REGLES.pays },
       phone_number_collection: { enabled: true },
       locale: 'fr',
-      metadata: { code_promo: codeValide || '', livraison: String(livraison), panier: lignes.map(l => `${l.id}x${l.qty}`).join(',').slice(0, 480) },
+      ...(modeLiv === 'relais' ? { custom_text: { shipping_address: { message: 'Indiquez votre adresse personnelle. Votre colis sera livré au point relais Mondial Relay choisi dans votre panier.' } } } : {}),
+      metadata: { mode_livraison: modeLiv, point_relais: modeLiv === 'relais' ? pointRelais : '', code_promo: codeValide || '', livraison: String(livraison), panier: lignes.map(l => `${l.id}x${l.qty}`).join(',').slice(0, 480) },
     };
     if (livraison > 0) {
-      params.shipping_options = [{ shipping_rate_data: { type: 'fixed_amount', display_name: 'Livraison',
+      params.shipping_options = [{ shipping_rate_data: { type: 'fixed_amount', display_name: modeLiv === 'relais' ? 'Livraison en point relais Mondial Relay' : 'Livraison',
         fixed_amount: { amount: Math.round(livraison * 100), currency: 'eur' } } }];
     }
     if (remise > 0) {
@@ -189,6 +196,12 @@ function formaterAdresse(s) {
   const nom = (sd && sd.name) || (s.customer_details && s.customer_details.name) || '';
   return [nom, ad.line1, ad.line2, [ad.postal_code, ad.city].filter(Boolean).join(' '), ad.country].filter(Boolean).join('\n');
 }
+function adresseCommande(s) {
+  const base = formaterAdresse(s);
+  const point = s.metadata && s.metadata.point_relais;
+  if (s.metadata && s.metadata.mode_livraison === 'relais' && point) return ('POINT RELAIS MONDIAL RELAY : ' + point + '\n\nClient :\n' + base).slice(0, 900);
+  return base;
+}
 async function lignesLisibles(s) {
   try {
     const li = await stripe.checkout.sessions.listLineItems(s.id, { limit: 100 });
@@ -201,7 +214,7 @@ async function enregistrerCommande(s) {
   const r = await fetch(`${PB_URL}/api/collections/paiements_stripe/records`, { method: 'POST', headers: enc, body: JSON.stringify({
     id: crypto.createHash('sha1').update(s.id).digest('hex').slice(0, 15), session: s.id, statut: 'payee', montant: (s.amount_total || 0) / 100,
     email: s.customer_details && s.customer_details.email || '', nom: s.customer_details && s.customer_details.name || '',
-    telephone: s.customer_details && s.customer_details.phone || '', adresse: formaterAdresse(s),
+    telephone: s.customer_details && s.customer_details.phone || '', adresse: adresseCommande(s),
     code_promo: s.metadata && s.metadata.code_promo || '', livraison: Number(s.metadata && s.metadata.livraison || 0),
     details: (lisible || (s.metadata && s.metadata.panier) || '').slice(0, 1800), cle: PB_CLE }) });
   if (!r.ok) {
@@ -223,7 +236,9 @@ async function lireCodeBrut(code) {
 }
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log('Serveur Poupet v5 démarré sur le port ' + PORT));
+app.listen(PORT, () => console.log('Serveur Poupet v6 démarré sur le port ' + PORT));
 rafraichirCatalogue();
+rafraichirLivraison();
+setInterval(() => { rafraichirCatalogue(); rafraichirLivraison(); }, 5 * 60 * 1000);
 rafraichirLivraison();
 setInterval(() => { rafraichirCatalogue(); rafraichirLivraison(); }, 5 * 60 * 1000);

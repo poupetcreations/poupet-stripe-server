@@ -1,4 +1,4 @@
-// Serveur de paiement Poupet Créations — version 6 (livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
+// Serveur de paiement Poupet Créations — version 7 (cartes cadeaux : vente et utilisation, livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
 // Variables Railway : STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, SITE_URL, PB_URL, PB_CLE
 const crypto = require('crypto');
 const express = require('express');
@@ -65,7 +65,9 @@ app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res)
   try {
     if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
       const s = event.data.object;
-      if (s.payment_status === 'paid') await enregistrerCommande(s);
+      const meta = s.metadata || {};
+      if (meta.type === 'carte_cadeau') { if (s.payment_status === 'paid') await enregistrerCarte(s); }
+      else if (s.payment_status === 'paid' || (s.payment_status === 'no_payment_required' && meta.carte_cadeau)) await enregistrerCommande(s);
     }
     res.json({ received: true });
   } catch (err) {
@@ -76,8 +78,8 @@ app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res)
 
 app.use(express.json({ limit: '100kb' }));
 
-app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 6 }));
-app.get('/health', (req, res) => res.json({ status: 'ok', version: 6, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
+app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 7 }));
+app.get('/health', (req, res) => res.json({ status: 'ok', version: 7, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
 
 // ---------- Vérification d'un paiement (page « Merci ») ----------
 app.get('/session-status', async (req, res) => {
@@ -85,7 +87,10 @@ app.get('/session-status', async (req, res) => {
     const id = String(req.query.id || '');
     if (!/^cs_[A-Za-z0-9_]+$/.test(id)) return res.status(400).json({ error: 'id invalide' });
     const s = await stripe.checkout.sessions.retrieve(id);
-    res.json({ paid: s.payment_status === 'paid', amount: (s.amount_total || 0) / 100 });
+    const paye = s.payment_status === 'paid' || (s.payment_status === 'no_payment_required' && !!(s.metadata && s.metadata.carte_cadeau));
+    const out = { paid: paye, amount: (s.amount_total || 0) / 100 };
+    if (paye && s.metadata && s.metadata.type === 'carte_cadeau') { out.carte_code = codeCarte(s.id); out.carte_montant = Number(s.metadata.montant || 0); }
+    res.json(out);
   } catch (err) { res.status(404).json({ paid: false }); }
 });
 
@@ -98,6 +103,29 @@ function calculerLivraison(lignes, sousTotal) {
   if (lignes.some(l => l.category === 'sacs')) return REGLES.sacs;
   if (lignes.some(l => ['obj-13','obj-14','obj-15','obj-16','obj-17','obj-18','obj-19','obj-20','obj-21'].includes(l.id))) return REGLES.petits_objets;
   return REGLES.autres.tarif;
+}
+
+// ---------- Cartes cadeaux ----------
+const ALPHABET_CARTE = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function codeCarte(sessionId) {
+  const h = crypto.createHmac('sha256', String(process.env.STRIPE_WEBHOOK_SECRET || process.env.STRIPE_SECRET_KEY || 'poupet') + ':carte').update(String(sessionId)).digest();
+  let c = '';
+  for (let i = 0; i < 8; i++) c += ALPHABET_CARTE[h[i] % 32];
+  return 'CADEAU-' + c.slice(0, 4) + '-' + c.slice(4);
+}
+const estCarte = (code) => /^CADEAU-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(String(code || '').toUpperCase());
+async function lireCarteBrut(code) {
+  const c = String(code).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const q = new URLSearchParams({ filter: `code = "${c}"`, code: c, perPage: '1' });
+  const r = await fetch(`${PB_URL}/api/collections/cartes_cadeaux/records?${q}`);
+  if (!r.ok) throw new Error('Carte introuvable');
+  return (await r.json()).items[0] || null;
+}
+async function lireCarte(code) {
+  const rec = await lireCarteBrut(code);
+  if (!rec || rec.statut !== 'active' || !(Number(rec.solde) > 0)) return null;
+  if (rec.date_expiration && new Date(rec.date_expiration).getTime() + 86400000 < Date.now()) return null;
+  return rec;
 }
 
 // ---------- Code promo : relu dans la base à chaque paiement ----------
@@ -142,8 +170,12 @@ app.post('/create-checkout-session', async (req, res) => {
     }
 
     const sousTotal = eur(lignes.reduce((s, l) => s + l.price * l.qty, 0));
-    let remise = 0, codeValide = null;
-    if (code) {
+    let remise = 0, codeValide = null, carte = null;
+    if (code && estCarte(code)) {
+      carte = await lireCarte(code);
+      if (!carte) return res.status(400).json({ error: 'Cette carte cadeau n’est plus valable ou son solde est épuisé.' });
+      codeValide = carte.code;
+    } else if (code) {
       const rec = await lireCode(code);
       if (!rec) return res.status(400).json({ error: 'Ce code n’est plus valable.' });
       if (rec.montant_minimum > 0 && sousTotal < rec.montant_minimum) return res.status(400).json({ error: 'Montant minimum non atteint pour ce code.' });
@@ -155,7 +187,16 @@ app.post('/create-checkout-session', async (req, res) => {
       if (pointRelais.length < 5) return res.status(400).json({ error: 'Indiquez votre point relais Mondial Relay.' });
     }
     const livraison = calculerLivraison(lignes, sousTotal);
-    if (sousTotal - remise + livraison < 0.5) return res.status(400).json({ error: 'Montant trop faible' });
+    let utiliseCarte = 0, livraisonFacturee = livraison;
+    if (carte) {
+      const aPayer = eur(sousTotal + livraison);
+      utiliseCarte = Math.min(eur(Number(carte.solde)), aPayer);
+      const reste = eur(aPayer - utiliseCarte);
+      if (reste > 0 && reste < 0.5) utiliseCarte = eur(aPayer - 0.5); // Stripe n'accepte pas moins de 0,50 € à payer
+      if (!(utiliseCarte > 0)) return res.status(400).json({ error: 'Le solde de cette carte est trop faible pour cette commande.' });
+      remise = Math.min(utiliseCarte, sousTotal);
+      livraisonFacturee = eur(livraison - (utiliseCarte - remise));
+    } else if (sousTotal - remise + livraison < 0.5) return res.status(400).json({ error: 'Montant trop faible' });
 
     const params = {
       mode: 'payment',
@@ -170,14 +211,14 @@ app.post('/create-checkout-session', async (req, res) => {
       phone_number_collection: { enabled: true },
       locale: 'fr',
       ...(modeLiv === 'relais' ? { custom_text: { shipping_address: { message: 'Indiquez votre adresse personnelle. Votre colis sera livré au point relais Mondial Relay choisi dans votre panier.' } } } : {}),
-      metadata: { mode_livraison: modeLiv, point_relais: modeLiv === 'relais' ? pointRelais : '', code_promo: codeValide || '', livraison: String(livraison), panier: lignes.map(l => `${l.id}x${l.qty}`).join(',').slice(0, 480) },
+      metadata: { mode_livraison: modeLiv, point_relais: modeLiv === 'relais' ? pointRelais : '', code_promo: carte ? codeValide + ' (-' + utiliseCarte.toFixed(2).replace('.', ',') + ' EUR)' : (codeValide || ''), ...(carte ? { carte_cadeau: codeValide, carte_montant: String(utiliseCarte) } : {}), livraison: String(livraison), panier: lignes.map(l => `${l.id}x${l.qty}`).join(',').slice(0, 480) },
     };
-    if (livraison > 0) {
+    if (livraisonFacturee > 0) {
       params.shipping_options = [{ shipping_rate_data: { type: 'fixed_amount', display_name: modeLiv === 'relais' ? 'Livraison en point relais Mondial Relay' : 'Livraison',
-        fixed_amount: { amount: Math.round(livraison * 100), currency: 'eur' } } }];
+        fixed_amount: { amount: Math.round(livraisonFacturee * 100), currency: 'eur' } } }];
     }
     if (remise > 0) {
-      const coupon = await stripe.coupons.create({ amount_off: Math.round(remise * 100), currency: 'eur', duration: 'once', name: `Code ${codeValide}` });
+      const coupon = await stripe.coupons.create({ amount_off: Math.round(remise * 100), currency: 'eur', duration: 'once', name: carte ? 'Carte cadeau' : `Code ${codeValide}` });
       params.discounts = [{ coupon: coupon.id }];
     }
     const session = await stripe.checkout.sessions.create(params);
@@ -187,6 +228,66 @@ app.post('/create-checkout-session', async (req, res) => {
     res.status(500).json({ error: 'Paiement indisponible, réessayez.' });
   }
 });
+
+// ---------- Achat d'une carte cadeau ----------
+app.post('/create-giftcard-session', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const origin = req.headers.origin;
+    const site = SITES.includes(origin) ? origin : SITES.includes(String(b.siteUrl || '').replace(/\/$/, '')) ? String(b.siteUrl).replace(/\/$/, '') : null;
+    if (!site) return res.status(403).json({ error: 'Adresse non autorisée' });
+    const montant = Number(b.montant);
+    if (!Number.isInteger(montant) || montant < 10 || montant > 500) return res.status(400).json({ error: 'Choisissez un montant entier entre 10 et 500 €.' });
+    const email = String(b.email || '').trim().slice(0, 200);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'Indiquez une adresse email valide.' });
+    const nom = String(b.nom || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    const beneficiaire = String(b.beneficiaire || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    const message = String(b.message || '').replace(/\r/g, '').trim().slice(0, 300);
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      customer_email: email,
+      line_items: [{ quantity: 1, price_data: { currency: 'eur', unit_amount: montant * 100, product_data: { name: 'Carte cadeau Poupet Créations', description: 'Valable 12 mois, utilisable en une ou plusieurs fois sur tout le site.' } } }],
+      success_url: `${site}/?page=thank-you&session_id={CHECKOUT_SESSION_ID}&carte=1`,
+      cancel_url: `${site}/carte-cadeau`,
+      locale: 'fr',
+      metadata: { type: 'carte_cadeau', montant: String(montant), nom, beneficiaire, message },
+    });
+    res.json({ url: session.url });
+  } catch (err) {
+    console.error('Stripe carte cadeau:', err.message);
+    res.status(500).json({ error: 'Paiement indisponible, réessayez.' });
+  }
+});
+
+async function enregistrerCarte(s) {
+  const enc = { 'Content-Type': 'application/json' };
+  const m = s.metadata || {};
+  const code = codeCarte(s.id);
+  const id = crypto.createHash('sha1').update('carte' + s.id).digest('hex').slice(0, 15);
+  const montant = Number(m.montant || 0) || (s.amount_total || 0) / 100;
+  const exp = new Date(); exp.setFullYear(exp.getFullYear() + 1);
+  const expiration = exp.toISOString().slice(0, 10) + ' 12:00:00.000Z';
+  const r1 = await fetch(`${PB_URL}/api/collections/cartes_cadeaux/records`, { method: 'POST', headers: enc, body: JSON.stringify({
+    id, code, montant_initial: montant, solde: montant, statut: 'active', date_expiration: expiration, cle: PB_CLE }) });
+  if (!r1.ok) { const t = await r1.text(); if (!/unique|already|exists|validation_/i.test(t)) throw new Error('Carte non enregistrée : ' + r1.status); }
+  const r2 = await fetch(`${PB_URL}/api/collections/cartes_cadeaux_achats/records`, { method: 'POST', headers: enc, body: JSON.stringify({
+    id, code, montant, nom_acheteur: m.nom || (s.customer_details && s.customer_details.name) || '', email_acheteur: (s.customer_details && s.customer_details.email) || s.customer_email || '',
+    beneficiaire: m.beneficiaire || '', message: m.message || '', date_expiration: expiration, session: s.id, cle: PB_CLE }) });
+  if (!r2.ok) { const t = await r2.text(); if (!/unique|already|exists|validation_/i.test(t)) throw new Error('Achat de carte non enregistré : ' + r2.status); }
+}
+async function debiterCarte(code, utilise) {
+  for (let essai = 0; essai < 3; essai++) {
+    try {
+      const rec = await lireCarteBrut(code);
+      if (!rec) return;
+      const solde = Math.max(0, eur(Number(rec.solde) - utilise));
+      const r = await fetch(`${PB_URL}/api/collections/cartes_cadeaux/records/${rec.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ solde, statut: solde <= 0.004 ? 'epuisee' : 'active', cle: PB_CLE }) });
+      if (r.ok) return;
+    } catch (e) { /* nouvel essai */ }
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  console.error('Solde de carte non mis à jour :', code, utilise);
+}
 
 // ---------- Commande enregistrée seulement une fois payée ----------
 function formaterAdresse(s) {
@@ -222,6 +323,10 @@ async function enregistrerCommande(s) {
     if (/unique|already|exists/i.test(txt)) return; // déjà enregistrée
     throw new Error('Enregistrement impossible : ' + r.status);
   }
+  if (s.metadata && s.metadata.carte_cadeau) {
+    await debiterCarte(s.metadata.carte_cadeau, Number(s.metadata.carte_montant || 0));
+    return;
+  }
   const code = s.metadata && s.metadata.code_promo;
   if (code) {
     const rec = await lireCodeBrut(code);
@@ -236,9 +341,7 @@ async function lireCodeBrut(code) {
 }
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log('Serveur Poupet v6 démarré sur le port ' + PORT));
+app.listen(PORT, () => console.log('Serveur Poupet v7 démarré sur le port ' + PORT));
 rafraichirCatalogue();
-rafraichirLivraison();
-setInterval(() => { rafraichirCatalogue(); rafraichirLivraison(); }, 5 * 60 * 1000);
 rafraichirLivraison();
 setInterval(() => { rafraichirCatalogue(); rafraichirLivraison(); }, 5 * 60 * 1000);

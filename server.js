@@ -1,4 +1,4 @@
-// Serveur de paiement Poupet Créations — version 7 (cartes cadeaux : vente et utilisation, livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
+// Serveur de paiement Poupet Créations — version 8 (livraison à domicile 11 €, point relais 7,90 €, cartes cadeaux : vente et utilisation, livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
 // Variables Railway : STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, SITE_URL, PB_URL, PB_CLE
 const crypto = require('crypto');
 const express = require('express');
@@ -19,7 +19,7 @@ const eur = (n) => Math.round(n * 100) / 100;
 // ---------- Catalogue : relu sur le site toutes les 5 minutes ----------
 const CATALOGUE_URL = process.env.CATALOGUE_URL || 'https://poupetcreations.fr/catalogue-paiement.json';
 const LIVRAISON_URL = CATALOGUE_URL.replace('catalogue-paiement.json', 'livraison-paiement.json');
-let REGLES = { autres: { tarif: 7.9, seuil_gratuit: 80 }, petits_objets: 7.9, sacs: 7.9, petit_luminaire: 20, grand_luminaire: 50, seuil_grand_luminaire: 140, pays: ['FR'] };
+let REGLES = { autres: { tarif: 7.9, tarif_domicile: 11, seuil_gratuit: 80 }, petits_objets: 11, sacs: 11, petit_luminaire: 20, grand_luminaire: 50, seuil_grand_luminaire: 140, pays: ['FR'] };
 async function rafraichirLivraison() {
   try {
     const r = await fetch(LIVRAISON_URL + '?t=' + Date.now(), { signal: AbortSignal.timeout(8000) });
@@ -78,8 +78,8 @@ app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res)
 
 app.use(express.json({ limit: '100kb' }));
 
-app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 7 }));
-app.get('/health', (req, res) => res.json({ status: 'ok', version: 7, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
+app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 8 }));
+app.get('/health', (req, res) => res.json({ status: 'ok', version: 8, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
 
 // ---------- Vérification d'un paiement (page « Merci ») ----------
 app.get('/session-status', async (req, res) => {
@@ -95,14 +95,14 @@ app.get('/session-status', async (req, res) => {
 });
 
 // ---------- Livraison : mêmes règles que le panier ----------
-function calculerLivraison(lignes, sousTotal) {
+function calculerLivraison(lignes, sousTotal, mode) {
   const lum = lignes.filter(l => l.category === 'luminaires');
   if (lum.length) return lum.some(l => l.price > REGLES.seuil_grand_luminaire) ? REGLES.grand_luminaire : REGLES.petit_luminaire;
   // Hors luminaires (sacs et petits objets compris) : livraison offerte au-dessus du seuil, sinon frais fixes
   if (sousTotal >= REGLES.autres.seuil_gratuit) return 0;
-  if (lignes.some(l => l.category === 'sacs')) return REGLES.sacs;
-  if (lignes.some(l => ['obj-13','obj-14','obj-15','obj-16','obj-17','obj-18','obj-19','obj-20','obj-21'].includes(l.id))) return REGLES.petits_objets;
-  return REGLES.autres.tarif;
+  // Point relais Mondial Relay : tarif réduit ; livraison à domicile : tarif domicile (11 € par défaut)
+  if (mode === 'relais') return REGLES.autres.tarif;
+  return Number(REGLES.autres.tarif_domicile) > 0 ? Number(REGLES.autres.tarif_domicile) : REGLES.autres.tarif;
 }
 
 // ---------- Cartes cadeaux ----------
@@ -186,7 +186,7 @@ app.post('/create-checkout-session', async (req, res) => {
       if (lignes.some(l => l.category === 'luminaires')) return res.status(400).json({ error: 'Les luminaires sont livrés à domicile uniquement.' });
       if (pointRelais.length < 5) return res.status(400).json({ error: 'Indiquez votre point relais Mondial Relay.' });
     }
-    const livraison = calculerLivraison(lignes, sousTotal);
+    const livraison = calculerLivraison(lignes, sousTotal, modeLiv);
     let utiliseCarte = 0, livraisonFacturee = livraison;
     if (carte) {
       const aPayer = eur(sousTotal + livraison);
@@ -214,7 +214,7 @@ app.post('/create-checkout-session', async (req, res) => {
       metadata: { mode_livraison: modeLiv, point_relais: modeLiv === 'relais' ? pointRelais : '', code_promo: carte ? codeValide + ' (-' + utiliseCarte.toFixed(2).replace('.', ',') + ' EUR)' : (codeValide || ''), ...(carte ? { carte_cadeau: codeValide, carte_montant: String(utiliseCarte) } : {}), livraison: String(livraison), panier: lignes.map(l => `${l.id}x${l.qty}`).join(',').slice(0, 480) },
     };
     if (livraisonFacturee > 0) {
-      params.shipping_options = [{ shipping_rate_data: { type: 'fixed_amount', display_name: modeLiv === 'relais' ? 'Livraison en point relais Mondial Relay' : 'Livraison',
+      params.shipping_options = [{ shipping_rate_data: { type: 'fixed_amount', display_name: modeLiv === 'relais' ? 'Livraison en point relais Mondial Relay' : 'Livraison à domicile Colissimo',
         fixed_amount: { amount: Math.round(livraisonFacturee * 100), currency: 'eur' } } }];
     }
     if (remise > 0) {
@@ -341,7 +341,7 @@ async function lireCodeBrut(code) {
 }
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log('Serveur Poupet v7 démarré sur le port ' + PORT));
+app.listen(PORT, () => console.log('Serveur Poupet v8 démarré sur le port ' + PORT));
 rafraichirCatalogue();
 rafraichirLivraison();
 setInterval(() => { rafraichirCatalogue(); rafraichirLivraison(); }, 5 * 60 * 1000);

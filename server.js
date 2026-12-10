@@ -1,4 +1,4 @@
-// Serveur de paiement Poupet Créations — version 8 (livraison à domicile 11 €, point relais 7,90 €, cartes cadeaux : vente et utilisation, livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
+// Serveur de paiement Poupet Créations — version 9 (retrait à l’atelier sans frais de port, livraison à domicile 11 €, point relais 7,90 €, cartes cadeaux : vente et utilisation, livraison à domicile ou en point relais Mondial Relay, livraison offerte dès 80 € aussi sur sacs et petits objets, adresse et téléphone enregistrés, catalogue relu automatiquement sur le site)
 // Variables Railway : STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, SITE_URL, PB_URL, PB_CLE
 const crypto = require('crypto');
 const express = require('express');
@@ -78,8 +78,8 @@ app.post('/webhook', express.raw({ type: 'application/json' }), async (req, res)
 
 app.use(express.json({ limit: '100kb' }));
 
-app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 8 }));
-app.get('/health', (req, res) => res.json({ status: 'ok', version: 8, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
+app.get('/', (req, res) => res.json({ status: 'ok', message: 'Poupet Stripe Server', version: 9 }));
+app.get('/health', (req, res) => res.json({ status: 'ok', version: 9, produits: Object.keys(catalog).length, catalogue_maj: catalogueMaj }));
 
 // ---------- Vérification d'un paiement (page « Merci ») ----------
 app.get('/session-status', async (req, res) => {
@@ -96,6 +96,8 @@ app.get('/session-status', async (req, res) => {
 
 // ---------- Livraison : mêmes règles que le panier ----------
 function calculerLivraison(lignes, sousTotal, mode) {
+  // Retrait à l’atelier : aucun frais de port, quel que soit le panier
+  if (mode === 'atelier') return 0;
   const lum = lignes.filter(l => l.category === 'luminaires');
   if (lum.length) return lum.some(l => l.price > REGLES.seuil_grand_luminaire) ? REGLES.grand_luminaire : REGLES.petit_luminaire;
   // Hors luminaires (sacs et petits objets compris) : livraison offerte au-dessus du seuil, sinon frais fixes
@@ -147,7 +149,8 @@ async function lireCode(code) {
 app.post('/create-checkout-session', async (req, res) => {
   try {
     const { items, code, siteUrl } = req.body || {};
-    const modeLiv = (req.body && req.body.livraison_mode) === 'relais' ? 'relais' : 'domicile';
+    const modeDemande = req.body && req.body.livraison_mode;
+    const modeLiv = modeDemande === 'relais' ? 'relais' : modeDemande === 'atelier' ? 'atelier' : 'domicile';
     const pointRelais = String((req.body && req.body.point_relais) || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     const origin = req.headers.origin;
     const site = SITES.includes(origin) ? origin : SITES.includes(String(siteUrl || '').replace(/\/$/, '')) ? String(siteUrl).replace(/\/$/, '') : null;
@@ -207,7 +210,7 @@ app.post('/create-checkout-session', async (req, res) => {
       success_url: `${site}/?page=thank-you&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${site}/?paiement=annule`,
       billing_address_collection: 'required',
-      shipping_address_collection: { allowed_countries: REGLES.pays },
+      ...(modeLiv === 'atelier' ? {} : { shipping_address_collection: { allowed_countries: REGLES.pays } }),
       phone_number_collection: { enabled: true },
       locale: 'fr',
       ...(modeLiv === 'relais' ? { custom_text: { shipping_address: { message: 'Indiquez votre adresse personnelle. Votre colis sera livré au point relais Mondial Relay choisi dans votre panier.' } } } : {}),
@@ -300,6 +303,7 @@ function formaterAdresse(s) {
 function adresseCommande(s) {
   const base = formaterAdresse(s);
   const point = s.metadata && s.metadata.point_relais;
+  if (s.metadata && s.metadata.mode_livraison === 'atelier') return ('RETRAIT A L\'ATELIER (Anse)\n\nClient :\n' + base).slice(0, 900);
   if (s.metadata && s.metadata.mode_livraison === 'relais' && point) return ('POINT RELAIS MONDIAL RELAY : ' + point + '\n\nClient :\n' + base).slice(0, 900);
   return base;
 }
@@ -341,7 +345,7 @@ async function lireCodeBrut(code) {
 }
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log('Serveur Poupet v8 démarré sur le port ' + PORT));
+app.listen(PORT, () => console.log('Serveur Poupet v9 démarré sur le port ' + PORT));
 rafraichirCatalogue();
 rafraichirLivraison();
 setInterval(() => { rafraichirCatalogue(); rafraichirLivraison(); }, 5 * 60 * 1000);
